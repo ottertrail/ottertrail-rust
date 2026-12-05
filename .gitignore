@@ -1,0 +1,7 @@
+/target
+*.log
+.DS_Store
+
+# Local environment files can hold a secret key.
+.env
+.env.*

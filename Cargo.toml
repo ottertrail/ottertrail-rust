@@ -1,0 +1,19 @@
+[package]
+name = "ottertrail"
+version = "0.1.0"
+edition = "2024"
+# The oldest Rust that the dependencies support: sha2 0.11.3 needs 1.88.
+rust-version = "1.88"
+description = "Rust SDK for Ottertrail: sign user IDs on your server."
+license = "MIT"
+repository = "https://github.com/ottertrail/ottertrail-rust"
+readme = "README.md"
+keywords = ["analytics", "error-tracking", "hmac", "identify", "ottertrail"]
+categories = ["authentication", "web-programming"]
+include = ["/src/", "/tests/", "/README.md", "/LICENSE"]
+
+# The versions are the lowest that the crate supports, and the ones in Cargo.lock, so CI tests them.
+# A library does not pin exact versions here: that would stop its users' builds from sharing them.
+[dependencies]
+hmac = { version = "0.13.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }

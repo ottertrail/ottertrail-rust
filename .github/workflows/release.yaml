@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # Keep it the same as in ci.yaml.
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  crates-io:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The trusted publisher on crates.io names this environment, so only this job can publish.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The action has no versions: this is its master branch on 2026-11-15.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - name: Check the tag and the version
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match Cargo.toml's version $version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A pre-release part follows a hyphen, before any build metadata (+...).
+          case "${version%%+*}" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo package --locked
+      # A version that is on crates.io already, as the first one, which was published by hand
+      # before a trusted publisher could be added, or after a run whose GitHub release failed, only
+      # gets its release.
+      - name: Check whether crates.io has the version
+        id: registry
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          index="$RUNNER_TEMP/index.jsonl"
+          # The crate's file in crates.io's index: one line of JSON for each version.
+          status=$(curl --silent --show-error --retry 3 --output "$index" --write-out '%{http_code}' \
+            https://index.crates.io/ot/te/ottertrail)
+          if [ "$status" = 404 ]; then
+            published=false
+          elif [ "$status" = 200 ]; then
+            published=$(jq --slurp --arg version "$VERSION" 'any(.[]; .vers == $version)' "$index")
+          else
+            echo "::error::crates.io's index answered $status."
+            exit 1
+          fi
+          if [ "$published" = true ]; then
+            echo "::notice::ottertrail $VERSION is on crates.io already, so it is not published again."
+          fi
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+      # No stored token: crates.io trusts this workflow through OpenID Connect, and the token
+      # expires after 30 minutes. The action revokes it when the job ends.
+      - name: Get a crates.io token
+        id: auth
+        if: steps.registry.outputs.published == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish
+        if: steps.registry.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
+
+  github:
+    name: GitHub release
+    needs: crates-io
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.crates-io.outputs.prerelease }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --prerelease
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          fi
