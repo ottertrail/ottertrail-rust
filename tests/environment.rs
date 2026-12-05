@@ -1,35 +1,42 @@
-//! Tests of the default key, from `OTTERTRAIL_SECRET_KEY`.
+//! Tests of the defaults from the environment: the key from `OTTERTRAIL_SECRET_KEY`, and the
+//! instance's address from `OTTERTRAIL_HOST`.
 //!
 //! Changing the environment while other tests run is unsafe, so each test runs again in a child
 //! process, with the environment that it needs.
+
+mod common;
 
 use std::env;
 use std::ffi::OsStr;
 use std::process::Command;
 
-use ottertrail::{Error, sign_user_id, sign_user_id_with_key};
+use common::{Answer, Server, key};
+use ottertrail::{Error, Event, Options, sign_user_id, sign_user_id_with_key, track};
 
 const VARIABLE: &str = "OTTERTRAIL_SECRET_KEY";
+const HOST: &str = "OTTERTRAIL_HOST";
 const CHILD: &str = "OTTERTRAIL_TEST_CHILD";
 const SIGNATURE_42: &str = "f9ce1dc62773e0138b4971fbc75acaf0986230df854d6e38a0f2758850c4cb87";
-
-// Built from parts, so that secret scanners do not take it for a real key.
-fn key() -> String {
-    format!("sk_{}", "0123456789abcdef".repeat(4))
-}
 
 /// Runs the test `name` again in a child process whose `OTTERTRAIL_SECRET_KEY` is `value`, or is
 /// not set. Returns true in the child, which then makes the test's checks, and false in the parent.
 fn in_child(name: &str, value: Option<&OsStr>) -> bool {
+    in_child_with(name, &[(VARIABLE, value), (HOST, None)])
+}
+
+/// The same, with each variable set to its value, or not set.
+fn in_child_with(name: &str, variables: &[(&str, Option<&OsStr>)]) -> bool {
     if env::var_os(CHILD).is_some() {
         return true;
     }
     let mut command = Command::new(env::current_exe().expect("the path of the test binary"));
     command.args(["--exact", name]).env(CHILD, "1");
-    match value {
-        Some(value) => command.env(VARIABLE, value),
-        None => command.env_remove(VARIABLE),
-    };
+    for (variable, value) in variables {
+        match value {
+            Some(value) => command.env(variable, value),
+            None => command.env_remove(variable),
+        };
+    }
     let output = command.output().expect("the child process to run");
     let stdout = String::from_utf8_lossy(&output.stdout);
     // A wrong name would run no test, and pass.
@@ -113,5 +120,116 @@ fn a_variable_that_is_not_unicode_is_invalid() {
     let invalid = OsString::from_vec(b"sk_\xff".to_vec());
     if in_child("a_variable_that_is_not_unicode_is_invalid", Some(&invalid)) {
         assert_eq!(sign_user_id("42"), Err(Error::InvalidSecretKey));
+    }
+}
+
+mod track {
+    use super::*;
+
+    fn event() -> Event {
+        Event::new("subscription_started", "42")
+    }
+
+    fn some(text: &str) -> Option<&OsStr> {
+        Some(text.as_ref())
+    }
+
+    #[test]
+    fn reads_the_host_and_the_key_from_the_environment() {
+        let name = "track::reads_the_host_and_the_key_from_the_environment";
+        if env::var_os(CHILD).is_some() {
+            assert_eq!(track(&[event()], &Options::new()).unwrap().stored, 1);
+            return;
+        }
+        let server = Server::start(vec![Answer::stored(1)]);
+        let host = format!("{}/", server.origin);
+        in_child_with(name, &[(VARIABLE, some(&key())), (HOST, some(&host))]);
+        let requests = server.finish();
+        assert_eq!(
+            requests[0].headers["authorization"],
+            format!("Bearer {}", key())
+        );
+    }
+
+    #[test]
+    fn options_win_over_the_environment() {
+        let name = "track::options_win_over_the_environment";
+        if env::var_os(CHILD).is_some() {
+            let origin = env::var("TEST_ORIGIN").unwrap();
+            let options = Options::new().host(origin).secret_key(key());
+            assert_eq!(track(&[event()], &options).unwrap().stored, 1);
+            // An empty option is no value: it does not fall back to the environment.
+            let empty = Options::new().host("");
+            assert_eq!(track(&[event()], &empty), Err(Error::MissingHost));
+            let empty = Options::new().secret_key("");
+            assert_eq!(track(&[event()], &empty), Err(Error::MissingSecretKey));
+            return;
+        }
+        let server = Server::start(vec![Answer::stored(1)]);
+        let other_key = format!("sk_{}", "f".repeat(64));
+        in_child_with(
+            name,
+            &[
+                (VARIABLE, some(&other_key)),
+                (HOST, some("https://other.ottertrail.app")),
+                ("TEST_ORIGIN", some(&server.origin)),
+            ],
+        );
+        let requests = server.finish();
+        assert_eq!(
+            requests[0].headers["authorization"],
+            format!("Bearer {}", key())
+        );
+    }
+
+    #[test]
+    fn says_when_the_host_is_not_set() {
+        let name = "track::says_when_the_host_is_not_set";
+        if in_child_with(name, &[(VARIABLE, some(&key())), (HOST, None)]) {
+            assert_eq!(track(&[event()], &Options::new()), Err(Error::MissingHost));
+        }
+    }
+
+    #[test]
+    fn an_empty_host_variable_is_no_host() {
+        let name = "track::an_empty_host_variable_is_no_host";
+        if in_child_with(name, &[(VARIABLE, some(&key())), (HOST, some(""))]) {
+            assert_eq!(track(&[event()], &Options::new()), Err(Error::MissingHost));
+        }
+    }
+
+    #[test]
+    fn refuses_an_invalid_host_from_the_environment() {
+        let name = "track::refuses_an_invalid_host_from_the_environment";
+        let host = some("http://name.ottertrail.app");
+        if in_child_with(name, &[(VARIABLE, some(&key())), (HOST, host)]) {
+            assert_eq!(track(&[event()], &Options::new()), Err(Error::InvalidHost));
+        }
+    }
+
+    #[test]
+    fn says_when_the_key_is_not_set() {
+        let name = "track::says_when_the_key_is_not_set";
+        let host = some("https://name.ottertrail.app");
+        if in_child_with(name, &[(VARIABLE, None), (HOST, host)]) {
+            assert_eq!(
+                track(&[event()], &Options::new()),
+                Err(Error::MissingSecretKey)
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_key_from_the_environment_is_not_shown() {
+        let name = "track::an_invalid_key_from_the_environment_is_not_shown";
+        let invalid = format!("sk_{}", "g".repeat(64));
+        let host = some("https://name.ottertrail.app");
+        if in_child_with(name, &[(VARIABLE, some(&invalid)), (HOST, host)]) {
+            let error = track(&[event()], &Options::new()).unwrap_err();
+            assert_eq!(error, Error::InvalidSecretKey);
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains("ggg"), "{text}");
+            }
+        }
     }
 }

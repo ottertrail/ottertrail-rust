@@ -224,7 +224,7 @@ mod errors {
             ),
             (
                 Error::MissingSecretKey,
-                "Ottertrail: no secret key; pass it to sign_user_id_with_key(), or set OTTERTRAIL_SECRET_KEY",
+                "Ottertrail: no secret key; pass it, or set OTTERTRAIL_SECRET_KEY",
             ),
             (
                 Error::InvalidSecretKey,
