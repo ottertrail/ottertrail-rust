@@ -16,7 +16,12 @@ include = ["/src/", "/tests/", "/README.md", "/LICENSE"]
 # A library does not pin exact versions here: that would stop its users' builds from sharing them.
 [dependencies]
 hmac = { version = "0.13.0", default-features = false }
+# track() writes its requests and reads the instance's answers with serde_json.
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.3", default-features = false }
 # The standard library has no HTTP client. ureq is small and blocking, and uses rustls with ring
 # and Mozilla's root certificates, so it needs no async runtime and no OpenSSL.
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+# Random event IDs from the system's random source. 1.27 and later need a newer Rust than 1.88.
+uuid = { version = "1.26.1", default-features = false, features = ["v4"] }

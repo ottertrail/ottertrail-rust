@@ -407,6 +407,26 @@ mod checks {
         refused_event(escaped, Error::PropertiesSize);
     }
 
+    /// Properties of 7,701 bytes and the last text, as JSON.stringify() writes them. It writes 1e20
+    /// as 100000000000000000000, 21 bytes, and the instance measures that. serde_json sends 1e+20.
+    fn sized(last: usize) -> Event {
+        let mut event = event().property("f00", 1e20).property("f01", 1e20);
+        for index in 0..15 {
+            event = event.property(format!("t{index:02}"), "v".repeat(500));
+        }
+        event.property("t15", "v".repeat(last))
+    }
+
+    #[test]
+    fn measures_the_size_as_the_instance_does() {
+        // 8,193 bytes as the instance measures them, though 8,163 as sent.
+        refused_event(sized(492), Error::PropertiesSize);
+        let server = Server::start(vec![Answer::stored(1)]);
+        track(&[sized(491)], &options(&server.origin)).unwrap();
+        let body = &server.finish()[0].body;
+        assert!(body.contains(r#""f00":1e+20,"#), "{body}");
+    }
+
     #[test]
     fn a_property_set_again_counts_once() {
         let mut event = event();

@@ -1,14 +1,13 @@
 //! `track()`: events of signed-in users, sent from a site's server with the project's secret key.
 
-use std::collections::hash_map::RandomState;
 use std::env;
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::json::{self, Json};
+use serde::{Deserialize, Serialize, Serializer};
+use uuid::Uuid;
+
 use crate::{
     Error, SECRET_KEY_VARIABLE, check_secret_key, clean_user_id, is_javascript_whitespace,
 };
@@ -390,35 +389,89 @@ fn batch_json(events: &[Event], options: &Options, now: u64) -> Result<String, E
     if events.is_empty() || events.len() > MAX_EVENTS {
         return Err(Error::EventCount);
     }
-    let mut out = String::from(r#"{"v":1"#);
     if let Some(environment) = &options.environment {
         check_environment(environment)?;
-        out.push_str(r#","environment":"#);
-        json::write_string(&mut out, environment);
     }
     if let Some(release) = &options.release {
         check_release(release)?;
-        out.push_str(r#","release":"#);
-        json::write_string(&mut out, release);
     }
-    out.push_str(r#","events":["#);
-    for (index, event) in events.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        write_event(&mut out, event, now)?;
-    }
-    out.push_str("]}");
-    Ok(out)
+    let batch = Batch {
+        v: 1,
+        environment: options.environment.as_deref(),
+        release: options.release.as_deref(),
+        events: events
+            .iter()
+            .map(|event| sent_event(event, now))
+            .collect::<Result<_, _>>()?,
+    };
+    Ok(serde_json::to_string(&batch).expect("a batch has only text, finite numbers, and maps"))
 }
 
-fn write_event(out: &mut String, event: &Event, now: u64) -> Result<(), Error> {
+/// The body of `POST /api/server-events`.
+#[derive(Serialize)]
+struct Batch<'a> {
+    v: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<&'a str>,
+    events: Vec<SentEvent<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SentEvent<'a> {
+    id: String,
+    name: &'a str,
+    occurred_at: u64,
+    user_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Properties::is_empty")]
+    properties: Properties<'a>,
+}
+
+/// An event's properties, as a JSON object, in the order they were set.
+struct Properties<'a>(&'a [(String, Value)]);
+
+impl Properties<'_> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for Properties<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|(name, Value(value))| (name, PropertyValue(value))),
+        )
+    }
+}
+
+/// Keeps serde out of the public API: [`Value`] does not implement `Serialize`.
+struct PropertyValue<'a>(&'a Inner);
+
+impl Serialize for PropertyValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Inner::Null => serializer.serialize_unit(),
+            Inner::Bool(value) => serializer.serialize_bool(*value),
+            Inner::Integer(value) => serializer.serialize_i128(*value),
+            Inner::Float(value) => serializer.serialize_f64(*value),
+            Inner::Text(text) => serializer.serialize_str(text),
+        }
+    }
+}
+
+fn sent_event(event: &Event, now: u64) -> Result<SentEvent<'_>, Error> {
     check_event_name(&event.name)?;
     let user_id = clean_user_id(&event.user_id)?;
     let id = match &event.id {
         Some(id) if is_uuid(id) => id.clone(),
         Some(_) => return Err(Error::EventId),
-        None => new_event_id(),
+        None => Uuid::new_v4().to_string(),
     };
     let occurred_at = match event.occurred_at {
         None => now,
@@ -436,24 +489,15 @@ fn write_event(out: &mut String, event: &Event, now: u64) -> Result<(), Error> {
     if let Some(path) = &event.path {
         check_path(path)?;
     }
-    let properties = properties_json(&event.properties)?;
-
-    out.push_str(r#"{"id":"#);
-    json::write_string(out, &id);
-    out.push_str(r#","name":"#);
-    json::write_string(out, &event.name);
-    out.push_str(&format!(r#","occurredAt":{occurred_at},"userId":"#));
-    json::write_string(out, user_id);
-    if let Some(path) = &event.path {
-        out.push_str(r#","path":"#);
-        json::write_string(out, path);
-    }
-    if let Some(properties) = properties {
-        out.push_str(r#","properties":"#);
-        out.push_str(&properties);
-    }
-    out.push('}');
-    Ok(())
+    check_properties(&event.properties)?;
+    Ok(SentEvent {
+        id,
+        name: &event.name,
+        occurred_at,
+        user_id,
+        path: event.path.as_deref(),
+        properties: Properties(&event.properties),
+    })
 }
 
 fn check_event_name(name: &str) -> Result<(), Error> {
@@ -482,48 +526,90 @@ fn check_path(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// The properties as a JSON object, or nothing when there are none.
-fn properties_json(properties: &[(String, Value)]) -> Result<Option<String>, Error> {
-    if properties.is_empty() {
-        return Ok(None);
-    }
+fn check_properties(properties: &[(String, Value)]) -> Result<(), Error> {
     if properties.len() > MAX_PROPERTIES {
         return Err(Error::TooManyProperties);
     }
-    let mut out = String::from("{");
-    for (index, (name, Value(value))) in properties.iter().enumerate() {
+    for (name, Value(value)) in properties {
         let length = utf16_length(name, MAX_PROPERTY_NAME);
         // PostgreSQL takes no NUL.
         if length == 0 || length > MAX_PROPERTY_NAME || name.contains('\0') {
             return Err(Error::PropertyName);
         }
-        if index > 0 {
-            out.push(',');
-        }
-        json::write_string(&mut out, name);
-        out.push(':');
-        match value {
-            Inner::Null => out.push_str("null"),
-            Inner::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-            Inner::Integer(value) => out.push_str(&value.to_string()),
-            // Rust writes no exponent, so its text is never shorter than JavaScript's, and the
-            // limit in bytes below never lets through what the instance refuses.
-            Inner::Float(value) if value.is_finite() => out.push_str(&value.to_string()),
-            Inner::Float(_) => return Err(Error::PropertyValue),
+        let valid = match value {
+            Inner::Float(value) => value.is_finite(),
             Inner::Text(text) => {
-                if utf16_length(text, MAX_PROPERTY_TEXT) > MAX_PROPERTY_TEXT || text.contains('\0')
-                {
-                    return Err(Error::PropertyValue);
-                }
-                json::write_string(&mut out, text);
+                utf16_length(text, MAX_PROPERTY_TEXT) <= MAX_PROPERTY_TEXT && !text.contains('\0')
             }
+            Inner::Null | Inner::Bool(_) | Inner::Integer(_) => true,
+        };
+        if !valid {
+            return Err(Error::PropertyValue);
         }
     }
-    out.push('}');
-    if out.len() > MAX_PROPERTIES_BYTES {
+    if properties_size(properties) > MAX_PROPERTIES_BYTES {
         return Err(Error::PropertiesSize);
     }
-    Ok(Some(out))
+    Ok(())
+}
+
+/// The bytes of finite properties as the instance measures them: as JSON.stringify() writes the
+/// object that it reads, `{"name":value,...}`.
+fn properties_size(properties: &[(String, Value)]) -> usize {
+    let mut size = 2 + properties.len().saturating_sub(1);
+    for (name, Value(value)) in properties {
+        size += json_string_size(name) + 1;
+        size += match value {
+            Inner::Null => 4,
+            Inner::Bool(true) => 4,
+            Inner::Bool(false) => 5,
+            // JavaScript reads every number as an f64, and writes it again from that.
+            Inner::Integer(value) => javascript_number_size(*value as f64),
+            Inner::Float(value) => javascript_number_size(*value),
+            Inner::Text(text) => json_string_size(text),
+        };
+    }
+    size
+}
+
+/// The bytes of a string in JSON. serde_json escapes as JSON.stringify() does: `"`, `\`, and the
+/// controls below U+0020, with the same short escapes and lower-case `\u00xx`.
+fn json_string_size(text: &str) -> usize {
+    serde_json::to_string(text)
+        .expect("a str is always JSON")
+        .len()
+}
+
+/// The length of JavaScript's text of a finite number, which JSON.stringify() writes. It differs
+/// from serde_json's: JavaScript writes 1e20 as 100000000000000000000, not 1e+20, and 1.0 as 1.
+fn javascript_number_size(value: f64) -> usize {
+    // -0 is written as 0.
+    if value == 0.0 {
+        return 1;
+    }
+    // Rust's shortest digits that read back as the same f64, as JavaScript's: d[.ddd]e<exponent>.
+    let text = format!("{:e}", value.abs());
+    let (mantissa, exponent) = text.split_once('e').expect("{:e} writes an exponent");
+    let digits = i64::try_from(mantissa.len() - usize::from(mantissa.contains('.')))
+        .expect("an f64 has at most 17 digits");
+    // The value is 0.ddd times 10 to the power n, as ECMAScript's Number::toString names it.
+    let n = exponent
+        .parse::<i64>()
+        .expect("{:e} writes a whole exponent")
+        + 1;
+    let size = if digits <= n && n <= 21 {
+        n // ddd000
+    } else if 0 < n && n <= 21 {
+        digits + 1 // dd.d
+    } else if -6 < n && n <= 0 {
+        2 - n + digits // 0.000ddd
+    } else {
+        // d.ddde+x or de-x
+        let exponent_digits = i64::try_from((n - 1).unsigned_abs().to_string().len())
+            .expect("an exponent has at most 3 digits");
+        digits + i64::from(digits > 1) + 2 + exponent_digits
+    };
+    usize::try_from(size).expect("a size is positive") + usize::from(value < 0.0)
 }
 
 fn check_environment(environment: &str) -> Result<(), Error> {
@@ -559,40 +645,6 @@ fn is_uuid(id: &str) -> bool {
             8 | 13 | 18 | 23 => byte == b'-',
             _ => byte.is_ascii_hexdigit(),
         })
-}
-
-/// A random UUID v4.
-///
-/// The standard library has no random numbers on Rust 1.88. `RandomState` takes its keys from the
-/// system's random source, once a thread, and changes them for each new one. An event's ID only
-/// has to be unique, not secret, so this is enough, and needs no dependency.
-fn new_event_id() -> String {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let half = |which: u8| {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(count);
-        hasher.write_u128(nanos);
-        hasher.write_u8(which);
-        hasher.finish().to_le_bytes()
-    };
-    let mut bytes = [0_u8; 16];
-    bytes[..8].copy_from_slice(&half(0));
-    bytes[8..].copy_from_slice(&half(1));
-    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // the RFC 9562 variant
-    let hex = crate::to_hex(&bytes);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
 }
 
 /// The instance's origin, from the option or `OTTERTRAIL_HOST`, such as `https://name.ottertrail.app`.
@@ -716,18 +768,27 @@ fn attempt_once(agent: &ureq::Agent, url: &str, authorization: &str, body: &str)
         // An error without its body is still the instance's answer.
         Err(_) => String::new(),
     };
-    let answer = json::parse(&text);
     if status == 202 {
-        return Attempt::Done(counts(answer.as_ref()).ok_or(Error::Http {
-            status,
-            code: None,
-            message: Some("The answer has no counts.".to_owned()),
-        }));
+        let result = match serde_json::from_str::<Counts>(&text) {
+            Ok(counts) => Ok(TrackResult {
+                stored: counts.stored,
+                too_old: counts.too_old,
+                ignored: counts.ignored,
+            }),
+            Err(_) => Err(Error::Http {
+                status,
+                code: None,
+                message: Some("The answer has no counts.".to_owned()),
+            }),
+        };
+        return Attempt::Done(result);
     }
+    // A proxy's page, or a body that did not arrive, is an error without a code or a message.
+    let problem = serde_json::from_str::<Problem>(&text).unwrap_or_default();
     let error = Error::Http {
         status,
-        code: member(answer.as_ref(), "error"),
-        message: member(answer.as_ref(), "message"),
+        code: problem.error,
+        message: problem.message,
     };
     if status == 429 || status == 503 {
         Attempt::Retry(Failure { error, retry_after })
@@ -758,29 +819,20 @@ fn retry_after(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
-fn counts(answer: Option<&Json>) -> Option<TrackResult> {
-    let Some(Json::Object(members)) = answer else {
-        return None;
-    };
-    let count = |name: &str| match members.get(name) {
-        Some(Json::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= 9e15 => Some(*n as u64),
-        _ => None,
-    };
-    Some(TrackResult {
-        stored: count("stored")?,
-        too_old: count("tooOld")?,
-        ignored: count("ignored")?,
-    })
+/// The answer 202.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Counts {
+    stored: u64,
+    too_old: u64,
+    ignored: u64,
 }
 
-fn member(answer: Option<&Json>, name: &str) -> Option<String> {
-    match answer {
-        Some(Json::Object(members)) => match members.get(name) {
-            Some(Json::String(text)) => Some(text.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
+/// The body of every other answer of the instance.
+#[derive(Deserialize, Default)]
+struct Problem {
+    error: Option<String>,
+    message: Option<String>,
 }
 
 #[cfg(test)]
@@ -789,7 +841,15 @@ mod tests {
 
     #[test]
     fn makes_random_uuids_v4() {
-        let ids: Vec<String> = (0..1000).map(|_| new_event_id()).collect();
+        let events = vec![Event::new("e", "42"); 50];
+        let mut ids = Vec::new();
+        for _ in 0..20 {
+            let body = batch_json(&events, &Options::new(), 0).unwrap();
+            let batch: serde_json::Value = serde_json::from_str(&body).unwrap();
+            for event in batch["events"].as_array().unwrap() {
+                ids.push(event["id"].as_str().unwrap().to_owned());
+            }
+        }
         for id in &ids {
             assert!(is_uuid(id), "{id}");
             assert_eq!(&id[14..15], "4", "{id}");
@@ -859,5 +919,92 @@ mod tests {
         assert_eq!(retry_after("-1"), None);
         assert_eq!(retry_after("1.5"), None);
         assert_eq!(retry_after(""), None);
+    }
+
+    #[test]
+    fn serde_json_escapes_strings_as_javascript_does() {
+        // What JSON.stringify() writes for each, from Node.js.
+        for (text, javascript) in [
+            ("plain", r#""plain""#),
+            ("a\"b\\c/d", r#""a\"b\\c/d""#),
+            ("\u{8}\u{C}\n\r\t\u{0}\u{1F}", r#""\b\f\n\r\t\u0000\u001f""#),
+            // Only the controls below U+0020 are escaped.
+            (
+                "\u{7F}\u{85}\u{2028}\u{2029}é🦦",
+                "\"\u{7F}\u{85}\u{2028}\u{2029}é🦦\"",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(text).unwrap(), javascript, "{text:?}");
+            assert_eq!(json_string_size(text), javascript.len(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn measures_numbers_as_javascript_writes_them() {
+        // What String(number) gives in Node.js, which is what JSON.stringify() writes.
+        for (value, javascript) in [
+            (1.0, "1"),
+            (-1.0, "-1"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (9.5, "9.5"),
+            (0.1, "0.1"),
+            (-1.5, "-1.5"),
+            (123.456, "123.456"),
+            (1e16, "10000000000000000"),
+            (1e20, "100000000000000000000"),
+            (1.5e20, "150000000000000000000"),
+            (1e21, "1e+21"),
+            (1.5e21, "1.5e+21"),
+            (1.5e300, "1.5e+300"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (0.000001, "0.000001"),
+            (0.0000015, "0.0000015"),
+            (1e-7, "1e-7"),
+            (1.5e-7, "1.5e-7"),
+            (-1.5e-7, "-1.5e-7"),
+            (5e-324, "5e-324"),
+            (u64::MAX as f64, "18446744073709552000"),
+            (9_999_999_999_999_999_999_u64 as f64, "10000000000000000000"),
+            (9_007_199_254_740_993_i64 as f64, "9007199254740992"),
+            (0.1 + 0.2, "0.30000000000000004"),
+        ] {
+            assert_eq!(javascript_number_size(value), javascript.len(), "{value:e}");
+        }
+    }
+
+    #[test]
+    fn measures_properties_as_the_instance_does() {
+        let properties: Vec<(String, Value)> = [
+            ("a", Value::from(1e20)),
+            ("b", Value::from(1.0)),
+            ("c", Value::from(-0.0)),
+            ("d", Value::from("é\u{2028}\u{1}\"")),
+            ("e", Value::NULL),
+            ("f", Value::from(true)),
+            ("g", Value::from(false)),
+            ("h", Value::from(u64::MAX)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        // JSON.stringify() of what the instance reads from the body.
+        let javascript = concat!(
+            r#"{"a":100000000000000000000,"b":1,"c":0,"d":"é"#,
+            "\u{2028}",
+            r#"\u0001\"","e":null,"f":true,"g":false,"h":18446744073709552000}"#,
+        );
+        // serde_json writes the numbers otherwise, so its length is not the instance's.
+        let sent = serde_json::to_string(&Properties(&properties)).unwrap();
+        assert_eq!(
+            sent,
+            concat!(
+                r#"{"a":1e+20,"b":1.0,"c":-0.0,"d":"é"#,
+                "\u{2028}",
+                r#"\u0001\"","e":null,"f":true,"g":false,"h":18446744073709551615}"#,
+            )
+        );
+
+        assert_eq!(properties_size(&properties), javascript.len());
     }
 }

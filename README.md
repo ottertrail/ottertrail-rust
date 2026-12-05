@@ -13,7 +13,7 @@ It runs on your server, and does two things:
 cargo add ottertrail
 ```
 
-It depends on two RustCrypto crates, `hmac` and `sha2`, because Rust's standard library has no HMAC-SHA256. `track()` sends its requests with `ureq`, a small blocking HTTP client, with rustls for TLS. The API documentation is on [docs.rs](https://docs.rs/ottertrail).
+It depends on two RustCrypto crates, `hmac` and `sha2`, because Rust's standard library has no HMAC-SHA256. `track()` sends its requests with `ureq`, a small blocking HTTP client, with rustls for TLS. It writes and reads JSON with `serde_json`, and makes event IDs with `uuid`. The API documentation is on [docs.rs](https://docs.rs/ottertrail).
 
 ## Quick start
 
