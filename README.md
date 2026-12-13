@@ -45,7 +45,7 @@ Ottertrail's tracker can attach a signed-in user's ID to events. Anyone with the
    In a single-page app, return the user ID and its signature from your server. Once the tracker has loaded, call `window.ottertrail?.identify(userId, signature)` after sign-in, and when a page load restores a signed-in session. Call `window.ottertrail?.reset()` at sign-out.
 
 5. Open your site and sign in. The user shows on the project's Users page.
-6. Once your site sends a signature with every user ID, open General in the project's settings. Under Signed user IDs, turn on "Only accept signed user IDs". Events with a missing or wrong signature are still stored, without the user ID.
+6. Once your site sends a signature with every user ID, open General in the project's settings. Under Signed user IDs, turn on "Require signed user IDs". Events with a missing or wrong signature are still stored, without the user ID.
 7. To check it, sign in as a user who has not used the site before. The user shows on the Users page only when the signature is correct.
 
 ## `sign_user_id(user_id)`
@@ -59,7 +59,7 @@ Returns `Result<String, ottertrail::Error>`. The signature is 64 lower-case hex 
 
 Put the signature in the page beside the ID: in `data-user-signature` on the tracker's script tag, or as the second argument of `ottertrail.identify(id, signature)`. In `identify()`, pass an integer ID as a string: the tracker refuses a JavaScript number above 2^53 - 1.
 
-After your site sends signatures, turn on "Only accept signed user IDs" in the project's settings. Events with a missing or wrong signature are still stored, without the user ID.
+After your site sends signatures, turn on "Require signed user IDs" in the project's settings. Events with a missing or wrong signature are still stored, without the user ID.
 
 ### Example with axum
 
