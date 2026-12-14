@@ -303,6 +303,7 @@ No error contains the API key, in its message or in its debug output, so you can
 ### Limits
 
 - All of a person's keys share 100 requests an hour on Hobby, and 300 on other plans. Above that, the instance answers 429.
+- A Read and write key makes at most 30 changes an hour. All API keys of the instance together make at most 100 changes an hour. A change is a POST, PUT, or PATCH request. Above the limit, the instance answers 429 `too_many_requests`.
 - The answers are JSON values, without types. Typed models for each answer come in a later version.
 - The client is blocking. It does not have async methods.
 - An answer can have at most 64 MiB.
