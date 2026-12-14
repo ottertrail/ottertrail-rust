@@ -16,6 +16,20 @@ cargo package --locked --list                        # the files that are publis
 
 CI runs the tests on the latest stable Rust and on the oldest supported Rust, `rust-version` in `Cargo.toml`. It checks format, lints, docs, and the package with the Rust in `RUST_VERSION` in `.github/workflows/ci.yaml` and `release.yaml`. Change both when you move to a newer Rust. To raise the oldest supported Rust, change `rust-version`, the version in CI's matrix, and the README together.
 
+## The API's methods
+
+`src/api/operations.rs` has one method of `ottertrail::api::Client` for each operation of the API. `tests/operations.rs` calls each of them against a local server. A test, `tests/openapi.rs`, makes both files from `tests/openapi.json`, a copy of the API's OpenAPI file. Do not edit the two files by hand. The test fails when either file is not what `tests/openapi.json` makes.
+
+To update the methods to a newer API, copy its OpenAPI file, then make both files again:
+
+```sh
+curl -fsSL https://ottertrail.dev/openapi.json -o tests/openapi.json
+OTTERTRAIL_REGENERATE=1 cargo test --test openapi
+cargo test
+```
+
+Review the diff of the methods before you commit. A removed or renamed operation removes or renames a method, which is a breaking change.
+
 ## Commits
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/), for example `feat: add track()` or `fix: trim tabs in user IDs`.

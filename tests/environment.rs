@@ -1,5 +1,5 @@
-//! Tests of the defaults from the environment: the key from `OTTERTRAIL_SECRET_KEY`, and the
-//! instance's address from `OTTERTRAIL_HOST`.
+//! Tests of the defaults from the environment: the keys from `OTTERTRAIL_SECRET_KEY` and
+//! `OTTERTRAIL_API_KEY`, and the instance's address from `OTTERTRAIL_HOST`.
 //!
 //! Changing the environment while other tests run is unsafe, so each test runs again in a child
 //! process, with the environment that it needs.
@@ -227,6 +227,115 @@ mod track {
         if in_child_with(name, &[(VARIABLE, some(&invalid)), (HOST, host)]) {
             let error = track(&[event()], &Options::new()).unwrap_err();
             assert_eq!(error, Error::InvalidSecretKey);
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains("ggg"), "{text}");
+            }
+        }
+    }
+}
+
+mod api {
+    use super::*;
+    use ottertrail::api::{Client, Error};
+
+    const API_KEY: &str = "OTTERTRAIL_API_KEY";
+
+    fn api_key() -> String {
+        format!("otk_{}", "0123456789abcdef".repeat(4))
+    }
+
+    fn some(text: &str) -> Option<&OsStr> {
+        Some(text.as_ref())
+    }
+
+    #[test]
+    fn reads_the_host_and_the_key_from_the_environment() {
+        let name = "api::reads_the_host_and_the_key_from_the_environment";
+        if env::var_os(CHILD).is_some() {
+            let answer = Client::new().unwrap().list_projects().unwrap();
+            assert_eq!(answer["projects"], serde_json::json!([]));
+            return;
+        }
+        let server = Server::start(vec![Answer::json(200, r#"{"projects":[]}"#)]);
+        let host = format!("{}/", server.origin);
+        in_child_with(name, &[(API_KEY, some(&api_key())), (HOST, some(&host))]);
+        let requests = server.finish();
+        assert_eq!(requests[0].target, "/api/v1/projects");
+        assert_eq!(
+            requests[0].headers["authorization"],
+            format!("Bearer {}", api_key())
+        );
+    }
+
+    #[test]
+    fn settings_win_over_the_environment() {
+        let name = "api::settings_win_over_the_environment";
+        if env::var_os(CHILD).is_some() {
+            let origin = env::var("TEST_ORIGIN").unwrap();
+            let client = Client::builder()
+                .host(origin)
+                .api_key(api_key())
+                .build()
+                .unwrap();
+            client.list_projects().unwrap();
+            // An empty setting is no value: it does not fall back to the environment.
+            let empty = Client::builder().host("").build();
+            assert_eq!(empty.unwrap_err(), Error::MissingHost);
+            let empty = Client::builder().api_key("").build();
+            assert_eq!(empty.unwrap_err(), Error::MissingApiKey);
+            return;
+        }
+        let server = Server::start(vec![Answer::json(200, "{}")]);
+        let other_key = format!("otk_{}", "f".repeat(64));
+        in_child_with(
+            name,
+            &[
+                (API_KEY, some(&other_key)),
+                (HOST, some("https://other.ottertrail.app")),
+                ("TEST_ORIGIN", some(&server.origin)),
+            ],
+        );
+        let requests = server.finish();
+        assert_eq!(
+            requests[0].headers["authorization"],
+            format!("Bearer {}", api_key())
+        );
+    }
+
+    #[test]
+    fn says_when_the_key_is_not_set() {
+        let name = "api::says_when_the_key_is_not_set";
+        let host = some("https://name.ottertrail.app");
+        if in_child_with(name, &[(API_KEY, None), (HOST, host)]) {
+            assert_eq!(Client::new().unwrap_err(), Error::MissingApiKey);
+        }
+    }
+
+    #[test]
+    fn says_when_the_host_is_not_set() {
+        let name = "api::says_when_the_host_is_not_set";
+        if in_child_with(name, &[(API_KEY, some(&api_key())), (HOST, some(""))]) {
+            assert_eq!(Client::new().unwrap_err(), Error::MissingHost);
+        }
+    }
+
+    #[test]
+    fn refuses_an_invalid_host_from_the_environment() {
+        let name = "api::refuses_an_invalid_host_from_the_environment";
+        let host = some("http://name.ottertrail.app");
+        if in_child_with(name, &[(API_KEY, some(&api_key())), (HOST, host)]) {
+            assert_eq!(Client::new().unwrap_err(), Error::InvalidHost);
+        }
+    }
+
+    #[test]
+    fn an_invalid_key_from_the_environment_is_not_shown() {
+        let name = "api::an_invalid_key_from_the_environment_is_not_shown";
+        let invalid = format!("otk_{}", "g".repeat(64));
+        let host = some("https://name.ottertrail.app");
+        if in_child_with(name, &[(API_KEY, some(&invalid)), (HOST, host)]) {
+            let error = Client::new().unwrap_err();
+            assert_eq!(error, Error::InvalidApiKey);
             for text in [error.to_string(), format!("{error:?}")] {
                 assert!(!text.contains("ggg"), "{text}");
             }

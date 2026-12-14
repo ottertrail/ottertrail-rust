@@ -1,11 +1,13 @@
 //! The Rust SDK for [Ottertrail](https://ottertrail.dev), web analytics and error tracking.
 //!
-//! It does two things on your server:
+//! It does three things on your server:
 //!
 //! - [`sign_user_id`] signs the ID of a signed-in user, so that Ottertrail can trust that the ID
 //!   came from you. Put the signature in the page beside the ID: in `data-user-signature` on the
 //!   tracker's script tag, or as the second argument of `ottertrail.identify(id, signature)`.
 //! - [`track`] sends events of signed-in users from your server, such as a payment.
+//! - [`api::Client`] reads and changes the instance's data through its API v1, with a person's
+//!   API key.
 //!
 //! ```
 //! # let secret_key = format!("sk_{}", "0123456789abcdef".repeat(4));
@@ -35,6 +37,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod api;
+mod http;
 mod track;
 
 use std::env;
@@ -44,6 +48,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 pub use track::{Event, Options, RESERVED_EVENT_NAMES, TrackResult, Value, track};
+
+/// The JSON crate of the answers of [`api::Client`], so that callers can use the same version.
+pub use serde_json;
 
 /// The environment variable that [`sign_user_id`] and [`track`] read the secret key from.
 const SECRET_KEY_VARIABLE: &str = "OTTERTRAIL_SECRET_KEY";

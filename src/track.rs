@@ -8,12 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
+use crate::http::{self, ATTEMPTS, BACKOFF, DEFAULT_TIMEOUT, HostProblem, Problem};
 use crate::{
     Error, SECRET_KEY_VARIABLE, check_secret_key, clean_user_id, is_javascript_whitespace,
 };
 
-/// The environment variable that [`track`] reads the instance's address from.
-const HOST_VARIABLE: &str = "OTTERTRAIL_HOST";
 const MAX_EVENTS: usize = 50;
 const MAX_EVENT_NAME: usize = 200;
 const MAX_PATH: usize = 2_048;
@@ -25,11 +24,6 @@ const MAX_RELEASE: usize = 200;
 const MAX_ENVIRONMENT: usize = 64;
 /// The latest time that the instance takes, in milliseconds: JavaScript's latest date.
 const MAX_OCCURRED_AT: u64 = 8_640_000_000_000_000;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-const ATTEMPTS: usize = 3;
-/// The waits before the second and third attempts, when the instance sends no `Retry-After`.
-const BACKOFF: [Duration; ATTEMPTS - 1] = [Duration::from_secs(1), Duration::from_secs(2)];
-const MAX_RETRY_AFTER: u64 = 30;
 /// More than any answer of the instance.
 const MAX_ANSWER_BYTES: u64 = 64 * 1024;
 
@@ -360,7 +354,10 @@ pub fn track(events: &[Event], options: &Options) -> Result<TrackResult, Error> 
     if timeout.is_zero() {
         return Err(Error::ZeroTimeout);
     }
-    let origin = origin(options)?;
+    let origin = http::origin(options.host.as_deref()).map_err(|problem| match problem {
+        HostProblem::Missing => Error::MissingHost,
+        HostProblem::Invalid => Error::InvalidHost,
+    })?;
     let secret_key = match &options.secret_key {
         Some(secret_key) => secret_key.clone(),
         // A value that is not Unicode cannot be a valid key.
@@ -647,73 +644,9 @@ fn is_uuid(id: &str) -> bool {
         })
 }
 
-/// The instance's origin, from the option or `OTTERTRAIL_HOST`, such as `https://name.ottertrail.app`.
-fn origin(options: &Options) -> Result<String, Error> {
-    let host = match &options.host {
-        Some(host) => host.clone(),
-        None => env::var_os(HOST_VARIABLE)
-            .unwrap_or_default()
-            .into_string()
-            .map_err(|_| Error::InvalidHost)?,
-    };
-    if host.is_empty() {
-        return Err(Error::MissingHost);
-    }
-    parse_origin(&host).ok_or(Error::InvalidHost)
-}
-
-/// The origin of an http or https address with no path, query, fragment, or user, or nothing.
-fn parse_origin(text: &str) -> Option<String> {
-    let (scheme, rest) = text.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = rest.strip_suffix('/').unwrap_or(rest);
-    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
-        let (address, port) = after.split_once(']')?;
-        if address.is_empty() || !address.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return None;
-        }
-        (format!("[{}]", address.to_ascii_lowercase()), port)
-    } else {
-        let end = authority.find(':').unwrap_or(authority.len());
-        let (name, port) = authority.split_at(end);
-        let valid_name = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
-        if !valid_name {
-            return None;
-        }
-        (name.to_ascii_lowercase(), port)
-    };
-    if !port.is_empty() {
-        let digits = port.strip_prefix(':')?;
-        if digits.is_empty() || digits.len() > 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if digits.parse::<u32>().ok()? > 65_535 {
-            return None;
-        }
-    }
-    let local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
-    match scheme.as_str() {
-        "https" => {}
-        "http" if local => {}
-        _ => return None,
-    }
-    Some(format!("{scheme}://{host}{port}"))
-}
-
 /// Sends the body, with retries, and reads the answer.
 fn send(url: &str, secret_key: &str, body: &str, timeout: Duration) -> Result<TrackResult, Error> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        // Every status is read here, as an answer of the instance.
-        .http_status_as_error(false)
-        // The instance never redirects. A redirect is answered with an error, not followed.
-        .max_redirects(0)
-        .user_agent(concat!("ottertrail-rust/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
+    let agent = http::agent(timeout);
     let authorization = format!("Bearer {secret_key}");
     let mut attempt = 1;
     loop {
@@ -751,11 +684,7 @@ fn attempt_once(agent: &ureq::Agent, url: &str, authorization: &str, body: &str)
         Err(error) => return Attempt::Retry(network_failure(error)),
     };
     let status = response.status().as_u16();
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(retry_after);
+    let retry_after = http::retry_after_header(&response);
     let text = response
         .body_mut()
         .with_config()
@@ -783,8 +712,7 @@ fn attempt_once(agent: &ureq::Agent, url: &str, authorization: &str, body: &str)
         };
         return Attempt::Done(result);
     }
-    // A proxy's page, or a body that did not arrive, is an error without a code or a message.
-    let problem = serde_json::from_str::<Problem>(&text).unwrap_or_default();
+    let problem = Problem::read(text.as_bytes());
     let error = Error::Http {
         status,
         code: problem.error,
@@ -809,16 +737,6 @@ fn network_failure(error: ureq::Error) -> Failure {
     }
 }
 
-/// Seconds, at most 30. A date is not read: the usual waits are used then.
-fn retry_after(value: &str) -> Option<Duration> {
-    let value = value.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let seconds = value.parse().unwrap_or(u64::MAX).min(MAX_RETRY_AFTER);
-    Some(Duration::from_secs(seconds))
-}
-
 /// The answer 202.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -826,13 +744,6 @@ struct Counts {
     stored: u64,
     too_old: u64,
     ignored: u64,
-}
-
-/// The body of every other answer of the instance.
-#[derive(Deserialize, Default)]
-struct Problem {
-    error: Option<String>,
-    message: Option<String>,
 }
 
 #[cfg(test)]
@@ -858,67 +769,6 @@ mod tests {
         }
         let unique: std::collections::HashSet<&String> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());
-    }
-
-    #[test]
-    fn reads_origins() {
-        for (text, origin) in [
-            ("https://name.ottertrail.app", "https://name.ottertrail.app"),
-            (
-                "https://name.ottertrail.app/",
-                "https://name.ottertrail.app",
-            ),
-            (
-                "HTTPS://Name.Ottertrail.App:8443/",
-                "https://name.ottertrail.app:8443",
-            ),
-            ("http://localhost:3011", "http://localhost:3011"),
-            ("http://LOCALHOST", "http://localhost"),
-            ("http://127.0.0.1:3011/", "http://127.0.0.1:3011"),
-            ("http://[::1]:3011", "http://[::1]:3011"),
-            ("https://[2001:DB8::1]", "https://[2001:db8::1]"),
-        ] {
-            assert_eq!(parse_origin(text).as_deref(), Some(origin), "{text}");
-        }
-        for text in [
-            "name.ottertrail.app",
-            "http://name.ottertrail.app",
-            "http://127.0.0.2",
-            "http://localhost.example.com",
-            "ftp://name.ottertrail.app",
-            "https://",
-            "https:///",
-            "https://name.ottertrail.app/api",
-            "https://name.ottertrail.app//",
-            "https://name.ottertrail.app?x=1",
-            "https://name.ottertrail.app/#x",
-            "https://user:password@name.ottertrail.app",
-            "https://name.ottertrail.app:",
-            "https://name.ottertrail.app:99999",
-            "https://name.ottertrail.app:80a",
-            "https://name ottertrail.app",
-            "https://[::1",
-            "https://[]",
-            " https://name.ottertrail.app",
-            "https://name.ottertrail.app\n",
-        ] {
-            assert_eq!(parse_origin(text), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn reads_retry_after() {
-        assert_eq!(retry_after("5"), Some(Duration::from_secs(5)));
-        assert_eq!(retry_after(" 0 "), Some(Duration::ZERO));
-        assert_eq!(retry_after("31"), Some(Duration::from_secs(30)));
-        assert_eq!(
-            retry_after("99999999999999999999999"),
-            Some(Duration::from_secs(30))
-        );
-        assert_eq!(retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
-        assert_eq!(retry_after("-1"), None);
-        assert_eq!(retry_after("1.5"), None);
-        assert_eq!(retry_after(""), None);
     }
 
     #[test]

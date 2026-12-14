@@ -2,10 +2,11 @@
 
 The Rust SDK for [Ottertrail](https://ottertrail.dev), web analytics and error tracking.
 
-It runs on your server, and does two things:
+It runs on your server, and does three things:
 
 - `sign_user_id()` signs the ID of a signed-in user, so that Ottertrail can trust that the ID came from you.
 - `track()` sends events of signed-in users from your server, such as a payment or a cancelled subscription. See [Send events from your server](#send-events-from-your-server).
+- `ottertrail::api::Client` reads and changes your instance's data through its API. See [Use the API](#use-the-api).
 
 ## Install
 
@@ -13,7 +14,7 @@ It runs on your server, and does two things:
 cargo add ottertrail
 ```
 
-It depends on two RustCrypto crates, `hmac` and `sha2`, because Rust's standard library has no HMAC-SHA256. `track()` sends its requests with `ureq`, a small blocking HTTP client, with rustls for TLS. It writes and reads JSON with `serde_json`, and makes event IDs with `uuid`. The API documentation is on [docs.rs](https://docs.rs/ottertrail).
+It depends on two RustCrypto crates, `hmac` and `sha2`, because Rust's standard library has no HMAC-SHA256. `track()` and the API's client send their requests with `ureq`, a small blocking HTTP client, with rustls for TLS. It writes and reads JSON with `serde_json`, and makes event IDs with `uuid`. The API documentation is on [docs.rs](https://docs.rs/ottertrail).
 
 ## Quick start
 
@@ -225,6 +226,86 @@ Once it sends the request, these errors can come back:
 - `TimedOut`: the last attempt took longer than the timeout.
 
 No error contains the secret key, in its message or in its debug output, so you can log them.
+
+## Use the API
+
+`ottertrail::api::Client` calls the instance's API at `/api/v1` with an API key. The key belongs to a person, and works at that person's level, in every project that the person can open.
+
+1. In Ottertrail, open the account's menu at the bottom of the rail, then API keys. Press Create key. Choose Read only or Read and write, then copy the key.
+2. Set two variables in your server's environment. Keep the key out of browser code and out of source control:
+
+   ```sh
+   export OTTERTRAIL_HOST=https://your-instance.ottertrail.app
+   export OTTERTRAIL_API_KEY=otk_...
+   ```
+
+3. List the projects, then read Web analytics of the first project for the last 30 days:
+
+   ```rust
+   use ottertrail::api::Client;
+
+   // Reads OTTERTRAIL_HOST and OTTERTRAIL_API_KEY.
+   let client = Client::new()?;
+   let projects = client.list_projects()?;
+   let project_id = projects["projects"][0]["id"].as_str().unwrap_or_default();
+   let report = client.web_analytics(project_id, &[("period", "30d"), ("country", "MY")])?;
+   println!("{}", report["current"]);
+   ```
+
+The [API reference](https://ottertrail.dev/docs/api) has a page for each operation, with its parameters and an example answer.
+
+### Methods
+
+The client has one method for each operation of the API. The method's name is the operation's `operationId`, such as `list_projects`, `web_analytics`, or `update_check`.
+
+- Path parameters come first, in the path's order, as `&str`. The client percent-encodes them.
+- Query parameters are a slice of pairs, `&[(&str, &str)]`. To send a filter with more values, repeat its name: `&[("country", "MY"), ("country", "SG")]`. Pass `&[]` for a request without parameters.
+- A body is any value that implements `serde::Serialize`, such as `serde_json::json!({ "name": "Shop" })` or a struct of your own. The client sends it as JSON.
+
+Each method returns a `serde_json::Value`. A later version of the API can add fields to an answer. The `Value` keeps the new fields, so your code continues to work. To read an answer into a type of your own, use `ottertrail::api::decode`. Do not put `#[serde(deny_unknown_fields)]` on that type.
+
+The crate re-exports `serde_json` as `ottertrail::serde_json`, at the version that the client uses.
+
+### Settings
+
+`Client::new()` uses the defaults. `Client::builder()` sets them:
+
+- `.host(url)`: the instance's address, where its dashboard opens. Default: `OTTERTRAIL_HOST`. The same rules apply as for `track()`. After the instance moves to a domain of its own, use that domain. The client does not follow the redirect from the old address.
+- `.api_key(key)`: the API key, `otk_` followed by 64 lower-case hex characters. Default: `OTTERTRAIL_API_KEY`.
+- `.timeout(duration)`: how long one attempt can take. Default: 10 seconds.
+
+`.build()` checks the settings. It does not send a request. The variable does not replace an empty host or key. The debug output of the client and its builder never shows the key.
+
+The client blocks until the instance answers. In async code, call it with `tokio::task::spawn_blocking` or your runtime's equivalent.
+
+### Access
+
+A key with Read only access uses the read operations. A key with Read and write access also creates and changes data. The documentation of each method that needs Read and write says so. A key never deletes data. The client does not have delete methods.
+
+### Retries
+
+The client sends a GET, PUT, or PATCH request again after a network error, a timeout, or the answers 429, 502, 503, and 504. It sends a POST request again only after 429, because the instance refuses that request before it does any work. A request gets 3 attempts at most. Before each new attempt, the client waits for the time in the `Retry-After` header, up to 30 seconds. Without the header, it waits 1 second, then 2 seconds.
+
+### Errors
+
+Each method returns an `ottertrail::api::Error`, which implements `std::error::Error`:
+
+- `MissingApiKey`, `InvalidApiKey`, `MissingHost`, `InvalidHost`, `ZeroTimeout`: a setting is not valid. `build()` returns these errors.
+- `Body(reason)`: the body could not be written as JSON. The client did not send the request.
+- `Http { status, code, message }`: the instance refused the request. `code` and `message` are the instance's, such as `read_only` for a Read only key on a Read and write operation. [API keys](https://ottertrail.dev/docs/instance/api-keys) lists the codes.
+- `NotJson { status }`: the instance answered 2xx with a body that is not JSON.
+- `Network { attempts, cause }`: the last attempt could not reach the instance.
+- `TimedOut { attempts }`: the last attempt took longer than the timeout.
+- `Decode(reason)`: `decode()` could not read the answer into your type.
+
+No error contains the API key, in its message or in its debug output, so you can log them.
+
+### Limits
+
+- All of a person's keys share 100 requests an hour on Hobby, and 300 on other plans. Above that, the instance answers 429.
+- The answers are JSON values, without types. Typed models for each answer come in a later version.
+- The client is blocking. It does not have async methods.
+- An answer can have at most 64 MiB.
 
 ## Rust versions
 
